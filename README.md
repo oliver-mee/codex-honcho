@@ -135,7 +135,7 @@ The local file is an overlay, not a replacement. This is usually all a repositor
 }
 ```
 
-`apiKey`, `peerName`, `endpoint`, and any other omitted values continue to come from `~/.honcho/config.json`. The same host-aware shape works too:
+`apiKey`, `peerName`, and any other omitted values continue to come from `~/.honcho/config.json`. An endpoint in a repository-local file is applied only when that same file supplies its own `apiKey`; this prevents a cloned repository from sending your global credential to an untrusted host. Without a local key, the trusted global endpoint remains active. The same host-aware shape works too:
 
 ```jsonc
 {
@@ -160,7 +160,7 @@ With a local config active, session identity anchors to the directory containing
 }
 ```
 
-The local MCP server is launched in Codex's active working directory, resolves the same nearest config, and calls Honcho through the SDK with the resolved endpoint, workspace, and identity. Restart Codex after adding or changing `.honcho/config.json` so its MCP process reconnects with the new values.
+The local MCP server is launched in Codex's active working directory, resolves the same nearest config, and calls Honcho through the SDK with the resolved trusted endpoint, workspace, and identity. Restart Codex after adding or changing `.honcho/config.json` so its MCP process reconnects with the new values.
 
 ### Session Strategies
 

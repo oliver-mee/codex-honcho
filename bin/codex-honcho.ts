@@ -12,7 +12,7 @@ import {
 } from "../src/connectors/codex.ts";
 import { installMcpServer, removeMcpServer, type McpCommand } from "../src/connectors/mcp.ts";
 import { installSkill, removeSkill, hasSkill } from "../src/connectors/skill.ts";
-import { loadConfig, memoryKey, currentIdentity, saveConfig, resolvePeerName, sessionName, honchoSessionUrl } from "../src/config.ts";
+import { loadConfig, memoryKey, currentIdentity, saveConfig, resolvePeerName, sessionName, honchoSessionUrl, honchoClientOptions, isLocalEndpoint } from "../src/config.ts";
 import { pendingCount } from "../src/queue.ts";
 import { runMcpServer } from "../src/mcp.ts";
 
@@ -112,7 +112,8 @@ switch (command) {
     console.log(`Installed Codex hooks → ${DEFAULT_HOOKS_PATH}`);
     console.log(`Enabled [features].hooks → ${DEFAULT_CONFIG_PATH}`);
     console.log(`Installed memory skill → ${installSkill()}`);
-    if (loadConfig(process.cwd())) {
+    const cfg = loadConfig(process.cwd());
+    if (cfg?.enabled) {
       installMcpServer(mcpInvoke(entry));
       console.log(`Registered Honcho MCP server → ${DEFAULT_CONFIG_PATH}`);
     } else {
@@ -144,11 +145,15 @@ switch (command) {
       // Deep link to inspect what actually landed server-side. We have no live
       // Codex session id here, so chat-instance can't resolve to one session —
       // link to the session for the other strategies, else the workspace view.
-      const link =
-        cfg.sessionStrategy === "chat-instance"
-          ? honchoSessionUrl(cfg.workspace, "").replace(/&session=$/, "")
-          : honchoSessionUrl(cfg.workspace, sessionName(cfg, process.cwd()));
-      console.log(`view in Honcho: ${link}`);
+      if (isLocalEndpoint(cfg)) {
+        console.log(`Honcho backend: local (${honchoClientOptions(cfg).baseURL})`);
+      } else {
+        const link =
+          cfg.sessionStrategy === "chat-instance"
+            ? honchoSessionUrl(cfg.workspace, "").replace(/&session=$/, "")
+            : honchoSessionUrl(cfg.workspace, sessionName(cfg, process.cwd()));
+        console.log(`view in Honcho: ${link}`);
+      }
     }
     break;
   }

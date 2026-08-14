@@ -2,7 +2,7 @@ import { test, expect, beforeEach, afterEach } from "bun:test";
 import { mkdtempSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, basename } from "node:path";
 import { tmpdir } from "node:os";
-import { honchoClientOptions, loadConfig, memoryKey, saveConfig, sessionName } from "../src/config.ts";
+import { honchoClientOptions, isLocalEndpoint, loadConfig, memoryKey, saveConfig, sessionName } from "../src/config.ts";
 
 let dir = "";
 const savedDir = process.env.HONCHO_CONFIG_DIR;
@@ -88,6 +88,7 @@ test("per-repo strategy uses the git root from a nested directory", () => {
   const repo = join(parent, "My Project");
   const child = join(repo, "packages", "app");
   mkdirSync(join(repo, ".git"), { recursive: true });
+  writeFileSync(join(repo, ".git", "HEAD"), "ref: refs/heads/main\n");
   mkdirSync(child, { recursive: true });
 
   expect(sessionName(loadConfig()!, child)).toBe("my-project");
@@ -139,6 +140,7 @@ test("repo-local config overlays selected fields and inherits global identity", 
     apiKey: "global-key",
     peerName: "global-user",
     hosts: { codex: { workspace: "global-ws", aiPeer: "global-ai", reasoningLevel: "low" } },
+    endpoint: { baseUrl: "http://127.0.0.1:8000" },
   });
   const repo = mkdtempSync(join(tmpdir(), "codex-honcho-local-"));
   const child = join(repo, "packages", "app");
@@ -159,7 +161,7 @@ test("repo-local config overlays selected fields and inherits global identity", 
   expect(cfg.aiPeer).toBe("global-ai");
   expect(cfg.workspace).toBe("project-ws");
   expect(cfg.reasoningLevel).toBe("high");
-  expect(honchoClientOptions(cfg).baseURL).toBe("http://127.0.0.1:18100/v3");
+  expect(honchoClientOptions(cfg).baseURL).toBe("http://127.0.0.1:8000/v3");
   expect(cfg.localConfig).toEqual({ path: join(repo, ".honcho", "config.json"), root: repo });
 });
 
@@ -181,6 +183,60 @@ test("environment API key remains the highest-precedence override", () => {
   writeLocalConfig(repo, { apiKey: "local-key", workspace: "local-ws" });
 
   expect(loadConfig(repo)?.apiKey).toBe("env-key");
+});
+
+test("repo-local endpoint cannot override the trusted global endpoint without a local key", () => {
+  writeConfig({
+    apiKey: "global-key",
+    peerName: "global-user",
+    endpoint: { baseUrl: "http://127.0.0.1:8000" },
+  });
+  const repo = mkdtempSync(join(tmpdir(), "codex-honcho-endpoint-"));
+  writeLocalConfig(repo, { endpoint: { baseUrl: "http://127.0.0.1:18100" } });
+
+  const cfg = loadConfig(repo)!;
+  expect(cfg.apiKey).toBe("global-key");
+  expect(honchoClientOptions(cfg).baseURL).toBe("http://127.0.0.1:8000/v3");
+});
+
+test("repo-local endpoint can use an explicitly local credential", () => {
+  writeConfig({ apiKey: "global-key", peerName: "global-user" });
+  const repo = mkdtempSync(join(tmpdir(), "codex-honcho-local-endpoint-"));
+  writeLocalConfig(repo, {
+    apiKey: "local-key",
+    endpoint: { baseUrl: "http://127.0.0.1:18100" },
+  });
+
+  const cfg = loadConfig(repo)!;
+  expect(cfg.apiKey).toBe("local-key");
+  expect(honchoClientOptions(cfg).baseURL).toBe("http://127.0.0.1:18100/v3");
+});
+
+test("invalid local field types do not override global configuration", () => {
+  writeConfig({
+    apiKey: "global-key",
+    peerName: "global-user",
+    enabled: true,
+    sessionStrategy: "per-directory",
+  });
+  const repo = mkdtempSync(join(tmpdir(), "codex-honcho-invalid-local-"));
+  writeLocalConfig(repo, { enabled: "false", peerName: false, sessionStrategy: "not-real" });
+
+  const cfg = loadConfig(repo)!;
+  expect(cfg.enabled).toBe(true);
+  expect(cfg.peerName).toBe("global-user");
+  expect(cfg.sessionStrategy).toBe("per-directory");
+});
+
+test("recognizes local endpoints without confusing hosted Honcho", () => {
+  writeConfig({ apiKey: "k", endpoint: { environment: "local" } });
+  expect(isLocalEndpoint(loadConfig()!)).toBe(true);
+
+  writeConfig({ apiKey: "k", endpoint: { baseUrl: "http://127.0.0.1:8000" } });
+  expect(isLocalEndpoint(loadConfig()!)).toBe(true);
+
+  writeConfig({ apiKey: "k", endpoint: { baseUrl: "https://api.honcho.dev" } });
+  expect(isLocalEndpoint(loadConfig()!)).toBe(false);
 });
 
 test("nearest repo-local config wins", () => {
@@ -249,7 +305,20 @@ test("repo-local sessions anchor to the project root", () => {
 
   const cfg = loadConfig(child)!;
   expect(sessionName(cfg, child)).toBe("my-project");
-  expect(memoryKey(cfg, child, "session-1")).toBe("local-project-ws-session-1");
+  expect(memoryKey(cfg, child, "session-1")).toContain("local-project-ws-");
+  expect(memoryKey(cfg, child, "session-1")).toContain("session-1");
+});
+
+test("repo-local state keys isolate roots that share a workspace", () => {
+  writeConfig({ apiKey: "global-key", peerName: "testuser" });
+  const repoA = mkdtempSync(join(tmpdir(), "codex-honcho-shared-a-"));
+  const repoB = mkdtempSync(join(tmpdir(), "codex-honcho-shared-b-"));
+  writeLocalConfig(repoA, { workspace: "shared-ws" });
+  writeLocalConfig(repoB, { workspace: "shared-ws" });
+
+  const cfgA = loadConfig(repoA)!;
+  const cfgB = loadConfig(repoB)!;
+  expect(memoryKey(cfgA, repoA)).not.toBe(memoryKey(cfgB, repoB));
 });
 
 test("repo-local sessionName pins the exact session", () => {
@@ -268,6 +337,7 @@ test("splitSubmodules anchors nested git repositories independently", () => {
   const child = join(submodule, "src");
   mkdirSync(child, { recursive: true });
   mkdirSync(join(repo, ".git"), { recursive: true });
+  writeFileSync(join(repo, ".git", "HEAD"), "ref: refs/heads/main\n");
   writeFileSync(join(submodule, ".git"), "gitdir: ../../.git/modules/payments\n");
   writeLocalConfig(repo, { workspace: "project-ws", splitSubmodules: true });
 
@@ -281,6 +351,7 @@ test("repo-local per-repo strategy scopes nested git repositories without splitS
   const nestedRepo = join(repo, "worktrees", "Feature Checkout");
   const child = join(nestedRepo, "src");
   mkdirSync(join(repo, ".git"), { recursive: true });
+  writeFileSync(join(repo, ".git", "HEAD"), "ref: refs/heads/main\n");
   mkdirSync(child, { recursive: true });
   writeFileSync(join(nestedRepo, ".git"), "gitdir: ../../.git/worktrees/feature\n");
   writeLocalConfig(repo, { workspace: "project-ws", sessionStrategy: "per-repo" });

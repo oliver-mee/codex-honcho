@@ -1,9 +1,11 @@
 import { homedir } from "node:os";
 import { join, basename, dirname, resolve, relative, isAbsolute, parse, sep } from "node:path";
-import { existsSync, readFileSync, mkdirSync, writeFileSync, chmodSync } from "node:fs";
+import { existsSync, readFileSync, mkdirSync, writeFileSync, chmodSync, statSync } from "node:fs";
 import { currentBranch } from "./git.ts";
 
 export type SessionStrategy = "per-directory" | "per-repo" | "git-branch" | "chat-instance";
+
+const SESSION_STRATEGIES: readonly SessionStrategy[] = ["per-directory", "per-repo", "git-branch", "chat-instance"];
 
 // codex-honcho shares the ~/.honcho/config.json file with the other Honcho
 // integrations. Codex-specific settings live under hosts.codex; root fields
@@ -23,6 +25,11 @@ const BASE_URLS = {
   local: "http://localhost:8000/v3",
 } as const;
 
+export interface EndpointConfig {
+  environment?: "production" | "local";
+  baseUrl?: string;
+}
+
 interface HostBlock {
   apiKey?: string;
   workspace?: string;
@@ -34,7 +41,7 @@ interface HostBlock {
   sessionStrategy?: SessionStrategy;
   sessionName?: string;
   splitSubmodules?: boolean;
-  endpoint?: { environment?: "production" | "local"; baseUrl?: string };
+  endpoint?: EndpointConfig;
 }
 
 interface FileConfig extends HostBlock {
@@ -61,7 +68,7 @@ export interface Config {
   sessionName?: string;
   // Repo-local only: anchor nested git repositories to their own sessions.
   splitSubmodules?: boolean;
-  endpoint?: { environment?: "production" | "local"; baseUrl?: string };
+  endpoint?: EndpointConfig;
   sessions?: Record<string, string>;
   // Present only when this config includes a repo-local overlay.
   localConfig?: LocalConfigInfo;
@@ -157,9 +164,65 @@ export function findLocalConfig(cwd: string): LocalConfigInfo | null {
   return null;
 }
 
+function isGitMarker(dir: string): boolean {
+  try {
+    const marker = join(dir, ".git");
+    const stat = statSync(marker);
+    if (stat.isFile()) return readFileSync(marker, "utf-8").trimStart().startsWith("gitdir:");
+    return stat.isDirectory() && existsSync(join(marker, "HEAD"));
+  } catch {
+    return false;
+  }
+}
+
 function localField(raw: FileConfig, key: (typeof LOCAL_FIELDS)[number]): unknown {
   const host = raw.hosts?.[HOST] as Record<string, unknown> | undefined;
   return host?.[key] ?? (raw as unknown as Record<string, unknown>)[key];
+}
+
+function normalizeEndpoint(value: unknown): EndpointConfig | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const raw = value as Record<string, unknown>;
+  const environmentValue = raw.environment;
+  const environment = environmentValue === undefined
+    ? undefined
+    : environmentValue === "production" || environmentValue === "local"
+      ? environmentValue
+      : null;
+  const baseUrlValue = raw.baseUrl;
+  if (environment === null) return undefined;
+  if (baseUrlValue !== undefined && (typeof baseUrlValue !== "string" || !baseUrlValue.trim())) return undefined;
+  if (environment === undefined && baseUrlValue === undefined) return undefined;
+  return {
+    ...(environment === undefined ? {} : { environment }),
+    ...(baseUrlValue === undefined ? {} : { baseUrl: baseUrlValue }),
+  };
+}
+
+function normalizeLocalField(raw: FileConfig, key: (typeof LOCAL_FIELDS)[number]): unknown {
+  const value = localField(raw, key);
+  if (value === undefined) return undefined;
+
+  switch (key) {
+    case "apiKey":
+      return typeof value === "string" && value.length > 0 ? value : undefined;
+    case "peerName":
+      return typeof value === "string" && value.trim() ? resolvePeerName(value) : undefined;
+    case "workspace":
+    case "aiPeer":
+    case "reasoningLevel":
+    case "sessionName":
+      return typeof value === "string" && value.length > 0 ? value : undefined;
+    case "enabled":
+    case "saveMessages":
+    case "injectPerPrompt":
+    case "splitSubmodules":
+      return typeof value === "boolean" ? value : undefined;
+    case "sessionStrategy":
+      return typeof value === "string" && SESSION_STRATEGIES.includes(value as SessionStrategy) ? value : undefined;
+    case "endpoint":
+      return normalizeEndpoint(value);
+  }
 }
 
 function applyLocalConfig(base: Config | null, local: LocalConfigInfo | null): Config | null {
@@ -178,13 +241,27 @@ function applyLocalConfig(base: Config | null, local: LocalConfigInfo | null): C
   const effective = base ? { ...base } : resolveFileConfig(raw);
   if (!effective) return base;
 
+  const localApiKey = normalizeLocalField(raw, "apiKey");
+  const localEndpoint = normalizeLocalField(raw, "endpoint");
+
   for (const key of LOCAL_FIELDS) {
-    const value = localField(raw, key);
+    if (key === "apiKey" || key === "endpoint") continue;
+    const value = normalizeLocalField(raw, key);
     if (value !== undefined) (effective as unknown as Record<string, unknown>)[key] = value;
   }
-  // Preserve the existing explicit environment override above both config
-  // files; a repo-local apiKey still works when HONCHO_API_KEY is absent.
-  if (process.env.HONCHO_API_KEY) effective.apiKey = process.env.HONCHO_API_KEY;
+
+  // A repository-local endpoint is untrusted. Do not send a global or
+  // environment API key to it; only an endpoint paired with an explicit local
+  // key can replace the trusted global endpoint.
+  if (typeof localApiKey === "string") effective.apiKey = localApiKey;
+  if (localEndpoint !== undefined && typeof localApiKey === "string") {
+    effective.endpoint = localEndpoint as EndpointConfig;
+  }
+  // Preserve the existing explicit environment override unless the local file
+  // intentionally supplied both its own endpoint and its own credential.
+  if (process.env.HONCHO_API_KEY && !(localEndpoint !== undefined && typeof localApiKey === "string")) {
+    effective.apiKey = process.env.HONCHO_API_KEY;
+  }
   if (!effective.apiKey) return base;
   effective.localConfig = local;
   return effective;
@@ -246,6 +323,18 @@ export function honchoClientOptions(config: Config) {
   };
 }
 
+export function isLocalEndpoint(config: Config): boolean {
+  if (config.endpoint?.environment === "local") return true;
+  const custom = config.endpoint?.baseUrl;
+  if (!custom) return false;
+  try {
+    const hostname = new URL(custom).hostname.replace(/^\[|\]$/g, "");
+    return hostname === "localhost" || hostname === "127.0.0.1" || hostname === "::1";
+  } catch {
+    return false;
+  }
+}
+
 function slug(s: string): string {
   return s.toLowerCase().replace(/[^a-z0-9-_]/g, "-");
 }
@@ -263,7 +352,7 @@ export function findNearestGitRoot(cwd: string, projectRoot?: string): string | 
     const root = projectRoot ? resolve(projectRoot) : parse(dir).root;
     if (!withinRoot(dir, root)) return null;
     for (let depth = 0; depth < 64; depth++) {
-      if (existsSync(join(dir, ".git"))) return dir;
+      if (isGitMarker(dir)) return dir;
       if (dir === root) break;
       const parent = dirname(dir);
       if (parent === dir || !withinRoot(parent, root)) break;
@@ -321,7 +410,7 @@ export function memoryKey(config: Config, cwd: string, sessionId?: string): stri
   // Keep queues/cursors/context from an existing global session out of a newly
   // activated repo-local workspace. The default path remains byte-for-byte
   // compatible with prior releases.
-  return config.localConfig ? `local-${config.workspace}-${key}` : key;
+  return config.localConfig ? `local-${slug(config.workspace)}-${slug(config.localConfig.root)}-${key}` : key;
 }
 
 // Deep link into the Honcho GUI for a given session. The web app lives at the

@@ -6,6 +6,8 @@
 - Run the Honcho MCP as a credential-free local stdio server so hooks and active-recall tools use the same repo-local endpoint, workspace, and identity.
 - Namespace local queue, cursor, and context keys by workspace to prevent messages captured before an override from crossing memory scopes.
 - Add the Hermes-compatible `per-repo` session strategy: all directories in a Git repository share the Git root's session name, with a per-directory fallback outside Git.
+- Keep repository-local endpoint overrides from inheriting global credentials, isolate local state by repository root, and report local backends instead of linking to the hosted dashboard.
+- Correct the SessionStart MCP hint to use the local server's actual tool names.
 
 ## 0.1.1
 
